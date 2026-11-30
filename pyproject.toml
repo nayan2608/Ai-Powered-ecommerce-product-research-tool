@@ -1,0 +1,23 @@
+[project]
+name = "ai-powered-ecommerce-product-research-tool"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Nayan Ramani", email = "nayanramani26@gmail.com" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "fastapi>=0.165.0",
+    "python-dotenv>=1.2.4",
+    "requests>=2.34.2",
+    "streamlit>=1.67.0",
+    "uvicorn>=0.55.0",
+]
+
+[project.scripts]
+ai-powered-ecommerce-product-research-tool = "ai_powered_ecommerce_product_research_tool:main"
+
+[build-system]
+requires = ["uv_build>=0.13.9,<0.14.0"]
+build-backend = "uv_build"
