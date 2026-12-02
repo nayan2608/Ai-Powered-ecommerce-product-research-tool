@@ -11,7 +11,7 @@ resolution-markers = [
 ]
 
 [[package]]
-name = "ai-powered-ecommerce-research-tool"
+name = "ai-powered-ecommerce-product-research-tool"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
