@@ -4,6 +4,7 @@ import json
 import os
 import re
 import math
+import logging
 import uvicorn
 import requests
 from dotenv import load_dotenv
@@ -21,6 +22,9 @@ DECODO_API_URL = os.getenv("DECODO_API_URL") or "https://data.decodo.com/v1/scra
 DECODO_AUTH_TOKEN = os.getenv("DECODO_AUTH_TOKEN")
 DECODO_REQUEST_TIMEOUT = int(os.getenv("DECODO_REQUEST_TIMEOUT") or "120")
 DECODO_MAX_WORKERS = int(os.getenv("DECODO_MAX_WORKERS") or "5")
+
+DEFAULT_AI_MODEL_API_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+DEFAULT_AI_MODEL_NAME = "gemini-3.8-flash"
 
 
 if not DECODO_AUTH_TOKEN:
@@ -488,6 +492,119 @@ def scrape_with_decodo_payload(source_name: str, payload: dict) -> dict:
             "error": str(error),
         }
 
+def get_ai_providers():
+    """Return configured AI providers in fallback order."""
+    providers = []
+    generic_key = os.getenv("DEFAULT_AI_MODEL_API_KEY")
+
+    if generic_key and not generic_key.startswith("your_"):
+        providers.append({
+            "name": "Custom AI",
+            "api_key": generic_key,
+            "api_url": os.getenv("AI_MODEL_API_URL") or DEFAULT_AI_MODEL_API_URL,
+            "model": os.getenv("AI_MODEL_NAME") or DEFAULT_AI_MODEL_NAME,
+        })
+    return providers
+
+def get_ai_temperature(api_url: str, temperature: float = 0.7) -> float:
+    """Get AI temperature based on API URL."""
+    return 1.0 if "kimi.com" in api_url else temperature
+
+def get_ai_timeout(api_url: str) -> int:
+    """Get AI timeout based on API URL."""
+    return 240 if "kimi.com" in api_url or "moonshot.ai" in api_url else 60
+
+def build_ai_payload(api_url: str, model: str, prompt: str, temperature: float = 0.7) -> dict:
+    """Build AI payload for chat completions."""
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+    }
+
+    if model in ("k3", "k3-256k", "kimi-k3"):
+        payload["reasoning_effort"] = "low"
+        payload["max_completion_tokens"] = 4096
+    else:
+        payload["temperature"] = get_ai_temperature(api_url, temperature)
+
+    if "moonshot.ai" in api_url or "googleapis.com" in api_url:
+        payload["response_format"] = {"type": "json_object"}
+
+    return payload
+
+def analyze_with_ai_model(niche: str, products: list[dict]) -> tuple[list[dict], str | None]:
+    """Optionally refine product scores, falling back to local evidence scores."""
+    if not products:
+        return [], None
+
+    prompt = f"""
+        Rank these extracted products for dropshipping without inventing information.
+
+        Niche: {niche}
+        Candidates, indexed from zero:
+        {json.dumps(products, indent=2)}
+
+        Consider problem solving, video demonstration, emotional appeal, shipping ease,
+        competition, bundling, supplier evidence, and year-round demand. Reject unsafe,
+        restricted, fragile, edible, medicinal, branded-risk, or difficult-to-ship items.
+
+        Return JSON only in this shape:
+        {{"ranked": [{{"candidate_index": 0, "viral_score": 0, "reason": "short reason"}}]}}
+        Use only supplied candidate indexes, integer scores from 0-100, and at most 10 items.
+    """
+
+    errors = []
+    for ai_settings in get_ai_providers():
+        payload = build_ai_payload(
+            ai_settings["api_url"], ai_settings["model"], prompt, temperature=0.2
+        )
+        headers = {
+            "accept": "application/json",
+            "content-type": "application/json",
+            "authorization": f"Bearer {ai_settings['api_key']}",
+        }
+        try:
+            response = requests.post(
+                ai_settings["api_url"],
+                headers=headers,
+                json=payload,
+                timeout=get_ai_timeout(ai_settings["api_url"]),
+            )
+            response.raise_for_status()
+            content = response.json()["choices"][0]["message"]["content"].strip()
+            if content.startswith("```"):
+                content = re.sub(r"^```(?:json)?\s*|\s*```$", "", content)
+            ranked_data = json.loads(content).get("ranked", [])
+            ranked = []
+            for item in ranked_data:
+                index = item.get("candidate_index")
+                if not isinstance(index, int) or not 0 <= index < len(products):
+                    continue
+                product = dict(products[index])
+                product["viral_score"] = max(0, min(100, int(item.get("viral_score", product["viral_score"]))))
+                product["reason"] = str(item.get("reason", ""))[:200]
+                ranked.append(product)
+            if ranked:
+                return sorted(ranked, key=lambda item: item["viral_score"], reverse=True)[:10], None
+            raise ValueError("AI returned no valid ranked candidates")
+        except (requests.RequestException, ValueError, KeyError, TypeError) as error:
+            status = getattr(getattr(error, "response", None), "status_code", None)
+            if status == 401 or "401" in str(error):
+                errors.append(f"{ai_settings['name']} authentication failed (401)")
+            elif status == 429 or "429" in str(error):
+                errors.append(f"{ai_settings['name']} quota or balance is unavailable (429)")
+            else:
+                errors.append(f"{ai_settings['name']} ranking failed")
+
+    if errors:
+        warning = f"{'; '.join(errors)}. Showing evidence-based scores."
+    else:
+        warning = "No AI provider is configured. Showing evidence-based scores."
+    if errors:
+        logging.warning("AI ranking unavailable: %s", "; ".join(errors))
+    return products[:10], warning
+
+
 def scrape_with_decodo(niche: str, logger=None) -> str:
     """Scrape all discovery sources for a niche using Decodo."""
     sources = build_source_urls(niche)
@@ -522,8 +639,8 @@ def run_discovery(niche: str) -> dict:
     discovery_data = scrape_with_decodo(niche)
     discovery_results = json.loads(discovery_data)
     candidates = extract_products(discovery_results)
-    # ranked_products, ai_warning = analyze_with_ai_model(niche, candidates)
-    # initial_products = ranked_products[:10]
+    ranked_products, ai_warning = analyze_with_ai_model(niche, candidates)
+    initial_products = ranked_products[:10]
     discovery_summary = []
     for result in discovery_results:
         summary = summarize_decodo_result(result)
@@ -532,10 +649,10 @@ def run_discovery(niche: str) -> dict:
         discovery_summary.append(summary)
     return {
         "niche": niche,
-        # "initial_products": initial_products,
+        "initial_products": initial_products,
         "discovery_summary": discovery_summary,
         "discovery_data": discovery_results,
-        # "ranking_warnings": [ai_warning] if ai_warning else [],
+        "ranking_warnings": [ai_warning] if ai_warning else [],
     }
 
 
@@ -546,13 +663,13 @@ def hunt_products(request: HuntRequest):
     return {
         "niche": request.niche,
         "message": "Viral product hunt placeholder",
-        "initial_products": [],
+        "initial_products": discovery["initial_products"],
         "final_products": [],
         "supplier_summary": {},
         "supplier_data": [],
         "discovery_summary": discovery["discovery_summary"],
         "discovery_data": discovery["discovery_data"],
-        "ranking_warnings": []
+        "ranking_warnings": discovery["ranking_warnings"],
     }
 
 
